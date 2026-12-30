@@ -4,10 +4,11 @@ import test from 'node:test';
 
 import AdmZip from 'adm-zip';
 
-import { afterSlug, shimPage, splitOpenPath } from '../lib/isolate.js';
+import { afterSlug, createOutside, shimPage, splitOpenPath } from '../lib/isolate.js';
 import { startServer } from './helpers/server.js';
 
 const DOCUMENT = { 'sec-fetch-dest': 'document', accept: 'text/html' };
+const OUTSIDE = { 'x-outside': '1' };
 
 // fetch() refuses to send Sec-Fetch-Dest and Cookie, which these rules read.
 function get(url, headers = {}) {
@@ -22,7 +23,7 @@ function get(url, headers = {}) {
 const cookies = (res) => (res.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
 
 async function start(t, env) {
-  const srv = await startServer({ ISOLATE_ARTIFACTS: '1', ...env });
+  const srv = await startServer({ ISOLATE_ARTIFACTS: '1', OUTSIDE_HEADER: 'X-Outside', ...env });
   t.after(() => srv.stop());
   const page = async (body) => (await srv.api('POST', '/api/artifacts', { type: 'html', content: '<!doctype html><p>hello', ...body })).json();
   const site = async (query) => {
@@ -49,6 +50,11 @@ test('the stand-in goes after the doctype and keeps every byte of the page', () 
   const out = shimPage(bytes);
   assert.equal(out.subarray(0, 23).toString(), '<!doctype html><script>');
   assert.deepEqual([...out.subarray(-2)], [0xe9, 0xff]);
+});
+
+test('a header name that no proxy can send stops the server', () => {
+  assert.throws(() => createOutside('x outside'), /OUTSIDE_HEADER/);
+  assert.equal(createOutside('').isOutside({ headers: { '': '1' } }), false);
 });
 
 test('every uploaded page runs in the sandbox, and a PDF and our own pages do not', async (t) => {
@@ -84,11 +90,54 @@ test('a locked website opens its files with the key in the path, for that site o
   assert.equal((await get(`${srv.base}/a/locked-site/${key}/app.js`)).status, 404);
 });
 
-test('without the setting nothing changes', async (t) => {
-  const { srv, page } = await start(t, { ISOLATE_ARTIFACTS: '' });
-  const { url } = await page({ slug: 'plain-page' });
+test('a private file is missing from outside, whatever the request brings', async (t) => {
+  const { srv, page, site } = await start(t);
+  const { url, revision } = await page({ slug: 'my-private' });
+  const { url: siteUrl } = await site('slug=my-site');
+  const missing = await get(`${srv.base}/a/not-there`, { ...DOCUMENT, ...OUTSIDE });
   const cookie = cookies(await get(url, DOCUMENT));
-  const res = await get(`${srv.base}/a/plain-page?raw=1`, { cookie });
+  const siteCookie = cookies(await get(siteUrl, DOCUMENT));
+  const key = (await get(`${srv.base}/a/my-site/index.html`, { ...DOCUMENT, cookie: siteCookie })).headers.location;
+  assert.equal((await get(`${srv.base}/a/my-private?raw=1`, { cookie })).status, 200);
+  const pin = await (await srv.api('POST', '/api/artifacts/my-private/pins', { expectedRevision: revision })).json();
+  const pinUrl = pin.url;
+  assert.equal((await get(pinUrl, DOCUMENT)).status, 302);
+  for (const [address, sent] of [[url], [url.split('?')[0], { cookie }], [siteUrl], [srv.base + key], [`${srv.base}/a/my-private/source`, { cookie }], [pinUrl]]) {
+    const res = await get(address, { ...DOCUMENT, ...OUTSIDE, ...sent });
+    assert.equal(res.status, 404, address);
+    assert.equal(res.body, missing.body, address);
+    assert.equal(cookies(res), '', address);
+  }
+});
+
+test('a flip to public opens the same address outside, and a flip back closes it', async (t) => {
+  const { srv, page } = await start(t);
+  const { url } = await page({ slug: 'flip-me' });
+  const outside = async () => (await get(url, { ...DOCUMENT, ...OUTSIDE })).status;
+  assert.equal(await outside(), 404);
+  await srv.api('PATCH', '/api/artifacts/flip-me', { visibility: 'public' });
+  assert.equal(await outside(), 200);
+  await srv.api('PATCH', '/api/artifacts/flip-me', { visibility: 'private' });
+  assert.equal(await outside(), 404);
+});
+
+test('a password page still asks and opens from outside', async (t) => {
+  const { srv, page } = await start(t);
+  await page({ slug: 'with-password', visibility: 'password', password: 'open sesame' });
+  assert.equal((await get(`${srv.base}/a/with-password`, { ...DOCUMENT, ...OUTSIDE })).status, 401);
+  const unlock = await fetch(`${srv.base}/a/with-password/unlock`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...OUTSIDE }, body: JSON.stringify({ password: 'open sesame' }),
+  });
+  assert.ok(unlock.ok);
+  const cookie = unlock.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
+  assert.equal((await get(`${srv.base}/a/with-password`, { ...DOCUMENT, ...OUTSIDE, cookie })).status, 200);
+});
+
+test('without the settings nothing changes', async (t) => {
+  const { srv, page } = await start(t, { ISOLATE_ARTIFACTS: '', OUTSIDE_HEADER: '' });
+  const { url } = await page({ slug: 'plain-page' });
+  const cookie = cookies(await get(url, { ...DOCUMENT, ...OUTSIDE }));
+  const res = await get(`${srv.base}/a/plain-page?raw=1`, { ...OUTSIDE, cookie });
   assert.equal(res.status, 200);
   assert.doesNotMatch(res.headers['content-security-policy'], /sandbox/);
   assert.doesNotMatch(res.body, /sessionStorage/);

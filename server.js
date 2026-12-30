@@ -128,7 +128,7 @@ import {
   socialBranding,
 } from './lib/branding.js';
 import { CONTROLS_CSS, KILN_CSS, KILN_SVG, PAPER_CSS, noticeCss, tokenCss } from './lib/page-style.js';
-import { afterSlug, isolates, loadsAPage, OPEN_TTL_MS, openPath, shimPage, splitOpenPath } from './lib/isolate.js';
+import { afterSlug, createOutside, isolates, loadsAPage, OPEN_TTL_MS, openPath, shimPage, splitOpenPath } from './lib/isolate.js';
 import { PIN_SANDBOX, runsApart, withStorageShim } from './lib/pin-frame.js';
 import {
   chatPicture, dropIfRefused, escapeHtml, parseDescription, parseOgImage, socialTags,
@@ -148,8 +148,10 @@ const PORT = Number(process.env.PORT || 3000);
 const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
 const API_KEY = process.env.ARTIFACTS_API_KEY;
 let origins;
+let outside;
 try {
   origins = createOrigins({ baseUrl: BASE_URL, contentUrl: process.env.CONTENT_URL });
+  outside = createOutside(process.env.OUTSIDE_HEADER);
 } catch (err) {
   console.error(err.message);
   process.exit(1);
@@ -518,6 +520,7 @@ function openTokenValid(token, meta) {
 }
 
 function installTokenValid(req, meta) {
+  if (outside.hides(req, meta)) return false;
   const token = typeof req.query.t === 'string' ? req.query.t : '';
   if (!token) return false;
   const p = verifySession(token, auth.sessionSecret);
@@ -538,6 +541,7 @@ function cacheAuthenticatedResponse(res) {
 // A dashboard session can read on its own host. API calls still require CSRF.
 async function artifactUnlocked(req, meta) {
   if (!artifactGated(meta)) return true;
+  if (outside.hides(req, meta)) return false;
   if (sessionPrincipal(req) || unlockValid(req, meta) || openTokenValid(req.openToken, meta)) return true;
   if (!meta.project) return false;
   const shared = projectPayloads(req, meta);
@@ -1096,7 +1100,8 @@ function notFound(res) {
 // A browser that held the key before and sends none now is told to reopen the original message.
 function deadLink(req, res) {
   const { slug } = req.params;
-  if (req.query.k !== undefined || !SLUG_RE.test(slug) || !readCookies(req, hadKeyCookieName(slug)).length) return notFound(res);
+  // From outside the key would not open it, so there is no advice to give.
+  if (outside.isOutside(req) || req.query.k !== undefined || !SLUG_RE.test(slug) || !readCookies(req, hadKeyCookieName(slug)).length) return notFound(res);
   return sendStatusCard(res, 404, NEEDS_KEY_COPY, { 'Cache-Control': 'private, no-store', Vary: 'Accept, Cookie' });
 }
 
@@ -3616,6 +3621,9 @@ function pinGrant(token, typ, slug, id) {
 }
 const pinCookie = (req, slug, id) => readCookies(req, 'pin').map((value) => pinGrant(value, 'pin-cookie', slug, id)).find(Boolean);
 
+// A pin is a private link.
+app.use('/a/_pins', (req, res, next) => (outside.isOutside(req) ? notFound(res) : next()));
+
 // _pins cannot be a slug. Keep the viewer on the artifact origin, outside all live gates.
 app.get('/a/_pins/:slug/:id/:part?', async (req, res, next) => {
   try {
@@ -3776,7 +3784,7 @@ app.use('/a/:slug', async (req, res, next) => {
     if (!token) return next();
     const { slug } = req.params;
     const meta = SLUG_RE.test(slug) ? await readMeta(slug) : null;
-    if (!meta || meta.disabled) return next(); // don't leak; normal gate 404s
+    if (!meta || meta.disabled || outside.hides(req, meta)) return next(); // don't leak; normal gate 404s
     // A private link that is right in every way but its date says that it ended. Somebody this
     // browser lets in anyway goes on as before.
     if (meta.slug === slug && meta.visibility === 'private' && capTokenEnded(token, slug, grantEpoch(meta), isExpired(meta))
