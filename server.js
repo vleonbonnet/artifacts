@@ -128,6 +128,7 @@ import {
   socialBranding,
 } from './lib/branding.js';
 import { CONTROLS_CSS, KILN_CSS, KILN_SVG, PAPER_CSS, noticeCss, tokenCss } from './lib/page-style.js';
+import { afterSlug, isolates, loadsAPage, OPEN_TTL_MS, openPath, shimPage, splitOpenPath } from './lib/isolate.js';
 import { PIN_SANDBOX, runsApart, withStorageShim } from './lib/pin-frame.js';
 import {
   chatPicture, dropIfRefused, escapeHtml, parseDescription, parseOgImage, socialTags,
@@ -154,6 +155,8 @@ try {
   process.exit(1);
 }
 const ARTIFACT_URL = origins.artifactBase;
+// Uploaded pages run apart from each other. See lib/isolate.js.
+const ISOLATE = process.env.ISOLATE_ARTIFACTS === '1';
 const LOCAL_NAME = /^(?:(?:.+\.)?localhost\.?|127(?:\.\d+){3}|\[::1\])$/i;
 const hostOf = (address) => (URL.canParse(address) ? new URL(address).hostname : '');
 const LOCAL_ONLY = LOCAL_NAME.test(hostOf(ARTIFACT_URL));
@@ -502,6 +505,18 @@ function signInstallToken(meta, now = Date.now()) {
   );
 }
 
+// The key in the path of an isolated page, see lib/isolate.js. Like the install token it binds the
+// slug and the epoch, so Rotate link and a change of access end it.
+async function mintOpenPath(meta) {
+  const claims = { typ: 'open', slug: meta.slug, epoch: grantEpoch(meta), exp: Date.now() + OPEN_TTL_MS };
+  return openPath(meta.slug, signSession(claims, await ensureSessionSecret()));
+}
+
+function openTokenValid(token, meta) {
+  const p = token ? verifySession(token, auth.sessionSecret) : null;
+  return p?.typ === 'open' && p.slug === meta.slug && p.epoch === grantEpoch(meta) && Number.isFinite(p.exp) && p.exp > Date.now();
+}
+
 function installTokenValid(req, meta) {
   const token = typeof req.query.t === 'string' ? req.query.t : '';
   if (!token) return false;
@@ -523,7 +538,7 @@ function cacheAuthenticatedResponse(res) {
 // A dashboard session can read on its own host. API calls still require CSRF.
 async function artifactUnlocked(req, meta) {
   if (!artifactGated(meta)) return true;
-  if (sessionPrincipal(req) || unlockValid(req, meta)) return true;
+  if (sessionPrincipal(req) || unlockValid(req, meta) || openTokenValid(req.openToken, meta)) return true;
   if (!meta.project) return false;
   const shared = projectPayloads(req, meta);
   if (!shared.length) return false;
@@ -975,7 +990,8 @@ function buildFrameHtml(meta, rawUrl, revision, { pin, fileUrl, answerToken } = 
     RAW_URL: escapeHtml(rawUrl),
     // Full screen would let an uploaded page draw over everything, this toolbar's place included,
     // so a pinned copy gets it only for a PDF. A copy that runs uploaded script runs apart.
-    FRAME_ATTRS: pin && runsApart(pin.type) ? ` sandbox="${PIN_SANDBOX}"` : !pin || pin.type === 'pdf' ? ' allow="fullscreen"' : '',
+    FRAME_ATTRS: (pin ? runsApart(pin.type) : ISOLATE && isolates(meta.type)) ? ` sandbox="${PIN_SANDBOX}"${pin ? '' : ' allow="fullscreen"'}`
+      : !pin || pin.type === 'pdf' ? ' allow="fullscreen"' : '',
     BAR_DOWNLOAD: inBar ? download : '',
     MENU_DOWNLOAD: inBar ? '' : download,
     ABOUT_COPY: pin && answerToken ? pinAbout(pin) : '',
@@ -3533,11 +3549,47 @@ async function serveSiteNotFound(req, res, meta) {
   if (!got) return missing(req, res);
   setArtifactCache(res, meta);
   const type = 'text/html; charset=utf-8';
+  if (ISOLATE) {
+    got.stream.destroy();
+    const page = await storage.getBuffer(`${siteRoot(meta)}/404.html`);
+    if (!page) return missing(req, res);
+    return res.status(404).set('Content-Type', type).end(req.method === 'HEAD' ? undefined : shimPage(page));
+  }
   const encoding = responseEncoding(req, res, type, got.size);
   res.status(404).set('Content-Type', type);
   if (encoding) res.set('Content-Encoding', 'gzip');
   else if (got.size != null) res.set('Content-Length', String(got.size));
   pipeStream(req, res, got.stream, encoding);
+}
+
+// The headers of an uploaded page, and of every file of a website. A sandboxed page has no origin,
+// so its module scripts, fonts and fetches are cross-origin and need the Allow-Origin. "*" never goes
+// with a cookie, so it opens nothing that a stranger could not load.
+function uploadHeaders(meta) {
+  if (!ISOLATE || !isolates(meta.type)) return ARTIFACT_HEADERS;
+  return {
+    ...ARTIFACT_HEADERS,
+    'Content-Security-Policy': `${APART_CSP}; sandbox ${PIN_SANDBOX}`,
+    ...(meta.type === 'zip' && { 'Access-Control-Allow-Origin': '*' }),
+  };
+}
+
+const apart = (html) => (ISOLATE ? withStorageShim(html) : html);
+
+// An HTML file as it was uploaded. In the sandbox it also gets the stand-in for localStorage.
+async function serveHtml(req, res, key, meta) {
+  if (!ISOLATE) return serveObject(req, res, key, meta);
+  const page = await storage.getBuffer(key).catch(() => null);
+  return page ? sendArtifactPage(req, res, meta, shimPage(page)) : missing(req, res);
+}
+
+// The pages of a locked website load their files with the key in their address.
+async function sentToOpenPath(req, res, meta) {
+  if (!ISOLATE || meta.type !== 'zip' || !artifactGated(meta) || req.openToken || !loadsAPage(req)) return false;
+  // Always starts with a slash: a website address without one was redirected before.
+  const rest = afterSlug(req.originalUrl).slice(1);
+  res.set('Cache-Control', 'no-store').redirect(302, (await mintOpenPath(meta)) + rest);
+  return true;
 }
 
 // The frame wrapper is our own page: inline styles/script + a same-origin iframe.
@@ -3693,6 +3745,26 @@ app.post('/a/_pins/:slug/:id/feedback', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// The key in the path of an isolated page. It comes off here, so every route below sees the address
+// of the file. An ended one sends a person back to that address, where their cookie counts.
+app.use('/a/:slug', async (req, res, next) => {
+  const keyed = ISOLATE && splitOpenPath(req.url);
+  if (!keyed) return next();
+  try {
+    const { slug } = req.params;
+    const meta = SLUG_RE.test(slug) ? await readMeta(slug) : null;
+    if (meta && openTokenValid(keyed.token, meta)) {
+      req.openToken = keyed.token;
+      req.url = keyed.rest;
+      return next();
+    }
+    if (loadsAPage(req) && SLUG_RE.test(slug)) return res.set('Cache-Control', 'no-store').redirect(302, `/a/${slug}${keyed.rest}`);
+    return notFound(res);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // Capability-link exchange: a valid ?k=<token> sets the slug-scoped unlock cookie, then
 // 302s to the same path with only `k` stripped (raw and the deep zip path preserved), so
 // the token leaves the address bar after first load. Runs before the /a routes below,
@@ -3745,7 +3817,7 @@ function labelUrl(req, revision) {
   const at = req.originalUrl.indexOf('?');
   const kept = at < 0 ? [] : req.originalUrl.slice(at + 1).split('&')
     .filter((p) => p && !new URLSearchParams(p).has(REVISION_PARAM));
-  return `${req.path}?${[...kept, `${REVISION_PARAM}=${revision}`].join('&')}`;
+  return `${at < 0 ? req.originalUrl : req.originalUrl.slice(0, at)}?${[...kept, `${REVISION_PARAM}=${revision}`].join('&')}`;
 }
 
 app.get('/a/:slug', zipSites.track, async (req, res) => {
@@ -3820,7 +3892,10 @@ app.get('/a/:slug', zipSites.track, async (req, res) => {
     }
     const source = await readSource(storage, meta).catch(() => null);
     const revision = source && contentRevision(meta.type, source);
-    const rawUrl = meta.type === 'zip' ? `/a/${slug}/?raw=1` : `/a/${slug}?raw=1${revision ? `&${REVISION_PARAM}=${revision}` : ''}`;
+    // A sandboxed page that reloads itself in the frame sends no cookie, so it needs the key as well.
+    const at = ISOLATE && isolates(meta.type) && artifactGated(meta)
+      ? await mintOpenPath(meta) : `/a/${slug}${meta.type === 'zip' ? '/' : ''}`;
+    const rawUrl = `${at}?raw=1${meta.type !== 'zip' && revision ? `&${REVISION_PARAM}=${revision}` : ''}`;
     res.set({
       'Content-Security-Policy': FRAME_CSP,
       'X-Content-Type-Options': 'nosniff',
@@ -3830,14 +3905,15 @@ app.get('/a/:slug', zipSites.track, async (req, res) => {
     return sendArtifactPage(req, res, meta, buildFrameHtml(meta, rawUrl, revision));
   }
 
-  res.set(ARTIFACT_HEADERS);
+  res.set(uploadHeaders(meta));
   if (meta.type === 'zip') {
     // Trailing slash so relative asset URLs resolve inside the site; keep ?raw=1
     // so a slash-less raw URL doesn't bounce back into the frame.
     if (!req.path.endsWith('/')) {
       return res.set('Cache-Control', 'no-store').redirect(301, `/a/${slug}/${wantsRaw ? '?raw=1' : ''}`);
     }
-    return serveObject(req, res, `${siteRoot(meta)}/index.html`, meta);
+    if (await sentToOpenPath(req, res, meta)) return;
+    return serveHtml(req, res, `${siteRoot(meta)}/index.html`, meta);
   }
   // The viewer frame sends the revision it expects, and is redirected to the one it is getting. A
   // page in the frame that links to itself drops the label and gets it back the same way.
@@ -3854,10 +3930,10 @@ app.get('/a/:slug', zipSites.track, async (req, res) => {
   }
   // The type changed while this loaded and took the source with it. Start over without a label:
   // serving the stored page under this one would name the wrong draft.
-  if (wanted && !buf) return res.set('Cache-Control', 'no-store').redirect(302, `/a/${slug}?raw=1`);
+  if (wanted && !buf) return res.set('Cache-Control', 'no-store').redirect(302, `${req.openToken ? openPath(slug, req.openToken) : `/a/${slug}`}?raw=1`);
   if (meta.type === 'md') {
     if (!buf) return notFound(res);
-    return sendArtifactPage(req, res, meta, await renderMd(meta, buf, revision));
+    return sendArtifactPage(req, res, meta, apart(await renderMd(meta, buf, revision)));
   }
   if (meta.type === 'bpmn') {
     if (!buf) return notFound(res);
@@ -3876,12 +3952,12 @@ app.get('/a/:slug', zipSites.track, async (req, res) => {
   }
   if (isReact) {
     if (!buf) return notFound(res);
-    return sendArtifactPage(req, res, meta, await renderJsx(meta, buf, revision));
+    return sendArtifactPage(req, res, meta, apart(await renderJsx(meta, buf, revision)));
   }
   // A labelled page is made from the bytes that were hashed. index.html is stored before the
   // source, so reading it here could show one draft under another draft's label.
-  if (wanted && buf) return sendArtifactPage(req, res, meta, buf);
-  return serveObject(req, res, `${slug}/index.html`, meta);
+  if (wanted && buf) return sendArtifactPage(req, res, meta, ISOLATE ? shimPage(buf) : buf);
+  return serveHtml(req, res, `${slug}/index.html`, meta);
 });
 
 // A browser's own download sends the session cookie and no CSRF header. These routes also take a
@@ -4094,7 +4170,7 @@ app.get('/a/:slug/*', zipSites.track, async (req, res) => {
     return sendPicture(req, res, meta, bytes, { download: wantsPdfDownload(req.query.download) });
   }
   if (meta.type !== 'zip') return notFound(res);
-  res.set(ARTIFACT_HEADERS);
+  res.set(uploadHeaders(meta));
 
   const played = PLAYED.exec(req.params[0]);
   const rel = played ? played[1] : req.params[0];
@@ -4113,6 +4189,12 @@ app.get('/a/:slug/*', zipSites.track, async (req, res) => {
     const [file, query] = req.originalUrl.split(/\?(.*)/s);
     return res.set('Cache-Control', 'no-store').redirect(307, `${file}/~play${query ? `?${query}` : ''}`);
   }
+  if (mimeForKey(key).startsWith('text/html')) {
+    if (await sentToOpenPath(req, res, meta)) return;
+    return serveHtml(req, res, key, meta);
+  }
+  // A browser shows no PDF in a sandbox. A PDF runs in its own viewer and reads no other page.
+  if (key.toLowerCase().endsWith('.pdf')) res.set('Content-Security-Policy', ARTIFACT_CSP);
   return serveObject(req, res, key, meta);
 });
 
